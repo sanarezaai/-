@@ -1,0 +1,315 @@
+name: Build IsoCheck APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate project files
+        run: |
+          mkdir -p app/src/main/java/com/example/isocheck
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "IsoCheck"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.isocheck"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.isocheck"
+                  minSdk = 24; targetSdk = 34
+                  versionCode = 1; versionName = "1.0"
+              }
+              buildFeatures { compose = true }
+              composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.activity:activity-compose:1.9.1")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="ISO Check"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/isocheck/MainActivity.kt <<'EOF'
+          package com.example.isocheck
+
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.OpenableColumns
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.compose.setContent
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.unit.dp
+          import kotlinx.coroutines.*
+          import java.nio.ByteBuffer
+          import java.nio.channels.FileChannel
+          import java.io.FileInputStream
+          import java.security.MessageDigest
+
+          enum class S { INFO, OK, WARN, BAD }
+          data class Row(val k: String, val v: String, val s: S = S.INFO)
+
+          fun le32(b: ByteArray, o: Int) = (0..3).fold(0L) { a, i -> a or ((b[o + i].toLong() and 255) shl (8 * i)) }
+          fun le16(b: ByteArray, o: Int) = ((b[o].toInt() and 255) or ((b[o + 1].toInt() and 255) shl 8))
+          fun txt(b: ByteArray, o: Int, n: Int) = String(b, o, n, Charsets.ISO_8859_1).trim().ifEmpty { "-" }
+          fun mb(n: Long) = "%.2f GB (%,d بایت)".format(n / 1073741824.0, n)
+
+          fun readAt(ch: FileChannel, size: Long, pos: Long, n: Int): ByteArray? {
+              if (pos < 0 || pos + n > size) return null
+              val bb = ByteBuffer.allocate(n); var p = pos
+              while (bb.hasRemaining()) { val r = ch.read(bb, p); if (r < 0) return null; p += r }
+              return bb.array()
+          }
+
+          suspend fun analyze(
+              ctx: android.content.Context, uri: Uri, name: String, expected: String,
+              onProgress: (Long, Long) -> Unit
+          ): List<Row> {
+              val rows = mutableListOf<Row>()
+              val pfd = ctx.contentResolver.openFileDescriptor(uri, "r") ?: return listOf(Row("خطا", "فایل باز نشد", S.BAD))
+              pfd.use {
+                  val fis = FileInputStream(it.fileDescriptor)
+                  val ch = fis.channel
+                  val size = it.statSize.takeIf { s -> s > 0 } ?: ch.size()
+                  rows += Row("نام فایل", name)
+                  rows += Row("حجم واقعی", mb(size))
+                  rows += Row("مضرب ۲۰۴۸ بایت", if (size % 2048 == 0L) "بله" else "خیر", if (size % 2048 == 0L) S.OK else S.WARN)
+
+                  // --- ISO9660 ---
+                  var isoSize = 0L
+                  val pvd = readAt(ch, size, 16 * 2048L, 2048)
+                  if (pvd == null || pvd[0].toInt() != 1 || txt(pvd, 1, 5) != "CD001") {
+                      rows += Row("ساختار ISO9660", "امضای CD001 پیدا نشد؛ ISO معتبر نیست", S.BAD)
+                  } else {
+                      val bs = le16(pvd, 128)
+                      isoSize = le32(pvd, 80) * bs
+                      rows += Row("ساختار ISO9660", "معتبر", S.OK)
+                      rows += Row("نام دیسک (Volume)", txt(pvd, 40, 32))
+                      rows += Row("سیستم", txt(pvd, 8, 32))
+                      rows += Row("ناشر", txt(pvd, 318, 128))
+                      rows += Row("ساخته‌شده با", txt(pvd, 574, 128))
+                      val d = txt(pvd, 813, 16)
+                      if (d.length >= 14) rows += Row("تاریخ ساخت", "${d.substring(0,4)}-${d.substring(4,6)}-${d.substring(6,8)} ${d.substring(8,10)}:${d.substring(10,12)}")
+                      rows += Row("اندازه‌ی اعلام‌شده در ISO", mb(isoSize))
+                      when {
+                          size < isoSize -> rows += Row("کامل بودن", "ناقص! ${mb(isoSize - size)} کم است", S.BAD)
+                          size == isoSize -> rows += Row("کامل بودن", "اندازه دقیقاً برابر است", S.OK)
+                          else -> rows += Row("کامل بودن", "${mb(size - isoSize)} اضافه (برای ISO هیبرید/EFI عادی است)", S.OK)
+                      }
+                      // Boot records
+                      var boot = false
+                      for (i in 16 until 48) {
+                          val sec = readAt(ch, size, i * 2048L, 2048) ?: break
+                          if (txt(sec, 1, 5) != "CD001") break
+                          if (sec[0].toInt() == 0 && txt(sec, 7, 23).startsWith("EL TORITO")) boot = true
+                          if (sec[0].toInt() == 255) break
+                      }
+                      rows += Row("بوت El Torito (BIOS/UEFI)", if (boot) "دارد" else "ندارد", if (boot) S.OK else S.WARN)
+                  }
+
+                  // --- MBR / GPT ---
+                  val first = readAt(ch, size, 0, 1024)
+                  if (first != null) {
+                      val mbr = (first[510].toInt() and 255) == 0x55 && (first[511].toInt() and 255) == 0xAA
+                      rows += Row("MBR هیبرید (امضای 55AA)", if (mbr) "دارد" else "ندارد", if (mbr) S.OK else S.WARN)
+                      val gpt = txt(first, 512, 8) == "EFI PART"
+                      rows += Row("جدول GPT", if (gpt) "دارد" else "ندارد")
+                      if (mbr) for (i in 0 until 4) {
+                          val o = 446 + i * 16
+                          val type = first[o + 4].toInt() and 255
+                          val start = le32(first, o + 8); val cnt = le32(first, o + 12)
+                          if (type == 0 || cnt == 0L) continue
+                          val end = (start + cnt) * 512
+                          val ok = end <= size
+                          rows += Row(
+                              "پارتیشن ${i + 1}",
+                              "نوع %02X%s | شروع %d | %.1f MB | %s".format(type, if (type == 0xEF) " (EFI)" else "", start, cnt * 512 / 1048576.0, if (ok) "کامل" else "بیرون از انتهای فایل"),
+                              if (ok) S.OK else S.BAD
+                          )
+                      }
+                  }
+
+                  // --- tail readable ---
+                  val tail = readAt(ch, size, maxOf(0, size - 4096), minOf(4096L, size).toInt())
+                  rows += Row("خواندن انتهای فایل", if (tail != null) "موفق" else "ناموفق", if (tail != null) S.OK else S.BAD)
+
+                  // --- SHA-256 streaming ---
+                  val md = MessageDigest.getInstance("SHA-256")
+                  val buf = ByteArray(4 * 1024 * 1024)
+                  ch.position(0)
+                  var done = 0L
+                  while (true) {
+                      currentCoroutineContext().ensureActive()
+                      val n = fis.read(buf)
+                      if (n < 0) break
+                      md.update(buf, 0, n); done += n
+                      onProgress(done, size)
+                  }
+                  val hex = md.digest().joinToString("") { b -> "%02x".format(b) }
+                  rows += Row("SHA-256 محاسبه‌شده", hex)
+                  val exp = Regex("[0-9a-fA-F]{64}").find(expected)?.value?.lowercase()
+                  when {
+                      exp == null -> rows += Row("مقایسه با هش رسمی", "هشی وارد نشد", S.WARN)
+                      exp == hex -> rows += Row("مقایسه با هش رسمی", "مطابق است ✔ (سالم)", S.OK)
+                      else -> rows += Row("مقایسه با هش رسمی", "مغایرت دارد ✘ (خراب/ناقص)", S.BAD)
+                  }
+                  if (done != size) rows += Row("هشدار", "تعداد بایت خوانده‌شده با حجم برابر نیست", S.BAD)
+              }
+              val verdict = when {
+                  rows.any { it.s == S.BAD } -> Row("نتیجه نهایی", "❌ فایل مشکل دارد، فلش نکنید", S.BAD)
+                  rows.any { it.k.startsWith("مقایسه") && it.s == S.WARN } -> Row("نتیجه نهایی", "⚠️ ساختار سالم است ولی هش رسمی مقایسه نشد", S.WARN)
+                  else -> Row("نتیجه نهایی", "✅ فایل کامل و سالم است", S.OK)
+              }
+              return listOf(verdict) + rows
+          }
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContent { MaterialTheme { Screen() } }
+              }
+
+              @Composable
+              fun Screen() {
+                  val scope = rememberCoroutineScope()
+                  var uri by remember { mutableStateOf<Uri?>(null) }
+                  var name by remember { mutableStateOf("") }
+                  var hash by remember { mutableStateOf("") }
+                  var progress by remember { mutableStateOf(0f) }
+                  var rows by remember { mutableStateOf(listOf<Row>()) }
+                  var job by remember { mutableStateOf<Job?>(null) }
+                  val running = job?.isActive == true
+
+                  val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
+                      if (u != null) {
+                          uri = u; rows = emptyList(); progress = 0f
+                          name = contentResolver.query(u, null, null, null, null)?.use { c ->
+                              val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                              if (c.moveToFirst() && i >= 0) c.getString(i) else null
+                          } ?: "iso"
+                      }
+                  }
+
+                  Column(
+                      Modifier.fillMaxSize().systemBarsPadding().padding(16.dp).verticalScroll(rememberScrollState()),
+                      verticalArrangement = Arrangement.spacedBy(12.dp)
+                  ) {
+                      Text("بررسی سلامت ISO", style = MaterialTheme.typography.headlineSmall)
+                      Button(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !running, modifier = Modifier.fillMaxWidth()) {
+                          Text(if (uri == null) "انتخاب فایل ISO" else "فایل: $name")
+                      }
+                      OutlinedTextField(
+                          value = hash, onValueChange = { hash = it }, enabled = !running,
+                          label = { Text("SHA-256 رسمی (اختیاری)") }, modifier = Modifier.fillMaxWidth()
+                      )
+                      Button(
+                          onClick = {
+                              if (running) { job?.cancel(); return@Button }
+                              val u = uri ?: return@Button
+                              rows = emptyList(); progress = 0f
+                              job = scope.launch {
+                                  try {
+                                      rows = withContext(Dispatchers.IO) {
+                                          analyze(applicationContext, u, name, hash) { d, t -> progress = d.toFloat() / t }
+                                      }
+                                  } catch (e: CancellationException) {
+                                      throw e
+                                  } catch (e: Exception) {
+                                      rows = listOf(Row("خطا", e.message ?: e.toString(), S.BAD))
+                                  }
+                              }
+                          },
+                          enabled = uri != null, modifier = Modifier.fillMaxWidth()
+                      ) { Text(if (running) "لغو" else "شروع بررسی") }
+
+                      if (running || progress > 0f) {
+                          LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                          Text("%.1f%%".format(progress * 100))
+                      }
+                      rows.forEach { r ->
+                          val c = when (r.s) {
+                              S.OK -> Color(0xFF2E7D32); S.WARN -> Color(0xFFEF6C00)
+                              S.BAD -> Color(0xFFC62828); S.INFO -> MaterialTheme.colorScheme.onSurface
+                          }
+                          Column {
+                              Text(r.k, style = MaterialTheme.typography.labelMedium)
+                              Text(r.v, color = c, style = MaterialTheme.typography.bodyMedium)
+                          }
+                          HorizontalDivider()
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IsoCheck-debug
+          path: app/build/outputs/apk/debug/*.apk
